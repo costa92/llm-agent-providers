@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,24 +179,24 @@ func TestStream_Ollama_Happy(t *testing.T) {
 
 func TestStream_Ollama_CancelMidStream(t *testing.T) {
 	release := make(chan struct{})
-	var wroteFirst atomic.Bool
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			t.Fatal("response writer missing Flusher")
+			t.Error("response writer missing Flusher")
+			return
 		}
 		_, _ = w.Write([]byte(`{"model":"llama3.1:8b","created_at":"2026-05-10T00:00:00Z","message":{"role":"assistant","content":"par"},"done":false}` + "\n"))
 		flusher.Flush()
-		wroteFirst.Store(true)
 		<-release
-		_, _ = w.Write([]byte(`{"model":"llama3.1:8b","created_at":"2026-05-10T00:00:00Z","message":{"role":"assistant","content":"tial"},"done":false}` + "\n"))
-		flusher.Flush()
 	}))
 	defer server.Close()
+	// Keep the stream idle until Next returns, and unblock Close even on a failed assertion.
+	defer close(release)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	m, err := New(WithModel("llama3.1:8b"), WithBaseURL(server.URL))
 	if err != nil {
 		t.Fatalf("New(): %v", err)
@@ -217,19 +216,20 @@ func TestStream_Ollama_CancelMidStream(t *testing.T) {
 	if ev.Kind != llm.EventTextDelta || ev.Text != "par" {
 		t.Fatalf("Next#1 = %+v, want text delta par", ev)
 	}
-	if !wroteFirst.Load() {
-		t.Fatal("first chunk not observed")
-	}
 
 	cancel()
-	close(release)
-	start := time.Now()
-	_, err = sr.Next()
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Next#2 error = %v, want context.Canceled", err)
-	}
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("cancel latency = %s, want <= 100ms", d)
+	nextErr := make(chan error, 1)
+	go func() {
+		_, err := sr.Next()
+		nextErr <- err
+	}()
+	select {
+	case err := <-nextErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Next#2 error = %v, want context.Canceled", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Next#2 did not return within 100ms of cancellation")
 	}
 }
 
